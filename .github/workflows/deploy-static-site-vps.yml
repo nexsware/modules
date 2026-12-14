@@ -71,6 +71,22 @@ on:
         required: false
         type: boolean
         default: false
+      # Other names the same site answers on — customers' own domains, CNAMEd
+      # at this server, that serve the same build (e.g. shipping.company.com
+      # for a product that lets a company use its own address).
+      #
+      # Each one gets its own server block and its OWN certificate, never a
+      # name on the main one. A customer controls their DNS: if one removes
+      # their record, a shared certificate could no longer be renewed, and the
+      # product's own domain would go down with theirs. Kept separate, a name
+      # whose DNS doesn't point here only fails its own certificate — a
+      # warning in the run, not a failed deploy. A name dropped from the list
+      # has its server block and certificate removed on the next deploy.
+      extra_domains:
+        description: 'Space-, comma- or newline-separated extra host names served by the same site, each with its own certificate. Their DNS must point at this server.'
+        required: false
+        type: string
+        default: ''
       certbot_email:
         description: 'Email for certbot SSL certificate. Leave empty to skip SSL.'
         required: false
@@ -146,6 +162,7 @@ jobs:
           NGINX_DOMAIN: ${{ inputs.nginx_domain }}
           ENVIRONMENT: ${{ inputs.environment }}
           INCLUDE_WWW: ${{ inputs.include_www }}
+          EXTRA_DOMAINS: ${{ inputs.extra_domains }}
         run: |
           if [ -n "${NGINX_DOMAIN}" ]; then
             RESOLVED="${NGINX_DOMAIN}"
@@ -181,6 +198,26 @@ jobs:
             echo "DEPLOY_SERVER_NAMES=${RESOLVED}" >> "$GITHUB_ENV"
             echo "DEPLOY_CERTBOT_ARGS=-d ${RESOLVED}" >> "$GITHUB_ENV"
           fi
+
+          # Extra names, checked here so a typo fails the run before anything
+          # touches the server. Lower-cased and de-duplicated; the site's own
+          # names are refused, since they already have a server block.
+          EXTRAS=""
+          for NAME in $(printf '%s' "${EXTRA_DOMAINS}" | tr ',\r\n' '   ' | tr 'A-Z' 'a-z'); do
+            NAME="${NAME%.}"
+            if ! printf '%s' "${NAME}" | grep -qE '^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'; then
+              echo "extra_domains: \"${NAME}\" is not a host name." >&2
+              exit 1
+            fi
+            if [ "${NAME}" = "${RESOLVED}" ] || [ "${NAME}" = "www.${RESOLVED}" ]; then
+              echo "extra_domains: ${NAME} is the site's own domain; it is already served." >&2
+              exit 1
+            fi
+            case " ${EXTRAS} " in *" ${NAME} "*) ;; *) EXTRAS="${EXTRAS:+${EXTRAS} }${NAME}" ;; esac
+          done
+          echo "DEPLOY_EXTRA_DOMAINS=${EXTRAS}" >> "$GITHUB_ENV"
+          [ -n "${EXTRAS}" ] && echo "Also serving: ${EXTRAS}"
+          true
 
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -277,6 +314,7 @@ jobs:
           DOMAIN="${DEPLOY_DOMAIN}"
           SERVER_NAMES="${DEPLOY_SERVER_NAMES}"
           CERTBOT_ARGS="${DEPLOY_CERTBOT_ARGS}"
+          EXTRAS="${DEPLOY_EXTRA_DOMAINS}"
           EMAIL="${{ inputs.certbot_email }}"
 
           # Built here rather than inline in the server block so the config
@@ -385,6 +423,36 @@ jobs:
           }
           NGINXEOF
 
+          # extra_domains: names dropped from the list lose their server block
+          # and their certificate, so a customer who has left stops being
+          # served and certbot stops trying to renew a name that no longer
+          # points here.
+          for F in /etc/nginx/sites-available/${DOMAIN}--*; do
+            [ -e "\$F" ] || continue
+            NAME="\${F##*/${DOMAIN}--}"
+            case " ${EXTRAS} " in
+              *" \$NAME "*) ;;
+              *)
+                echo "No longer serving \$NAME."
+                rm -f "\$F" "/etc/nginx/sites-enabled/${DOMAIN}--\$NAME"
+                if command -v certbot > /dev/null 2>&1; then
+                  certbot delete --cert-name "\$NAME" --non-interactive || true
+                fi
+                ;;
+            esac
+          done
+
+          # Each extra name is the server block above under another
+          # server_name, in a file of its own so certbot gives it a certificate
+          # of its own. Copied from the freshly written template on every
+          # deploy, so it can never drift from the main site's config; certbot
+          # puts its TLS lines back further down, as it does for the main one.
+          for NAME in ${EXTRAS}; do
+            sed -E "s/^([[:space:]]*server_name)[^;]*;/\1 \$NAME;/" \
+              /etc/nginx/sites-available/${DOMAIN} > "/etc/nginx/sites-available/${DOMAIN}--\$NAME"
+            ln -sf "/etc/nginx/sites-available/${DOMAIN}--\$NAME" "/etc/nginx/sites-enabled/${DOMAIN}--\$NAME"
+          done
+
           ln -sf /etc/nginx/sites-available/${DOMAIN} /etc/nginx/sites-enabled/${DOMAIN}
           rm -f /etc/nginx/sites-enabled/default
           nginx -t
@@ -468,6 +536,26 @@ jobs:
               rm -f "\${CONF}.pre-canonical" /tmp/canonical-www.awk
             fi
 
+            # extra_domains, one certificate each (see the input). A failure is
+            # a warning, not a failed deploy: the usual cause is a customer
+            # whose DNS doesn't point here yet, and that must not stop the
+            # product's own release. The name keeps answering on plain HTTP
+            # until its certificate is issued on a later deploy.
+            for NAME in ${EXTRAS}; do
+              XCONF="/etc/nginx/sites-available/${DOMAIN}--\$NAME"
+              if certbot --nginx -d "\$NAME" --cert-name "\$NAME" --email ${EMAIL} --agree-tos --non-interactive --redirect; then
+                # HTTP/2, as for the main site above.
+                if ! grep -qE 'listen[^;]*443 ssl[^;]*http2' "\$XCONF"; then
+                  cp "\$XCONF" "\$XCONF.pre-http2"
+                  sed -i -E 's/^([[:space:]]*listen[^;]*443 ssl)([^;]*);/\1 http2\2;/' "\$XCONF"
+                  nginx -t || mv "\$XCONF.pre-http2" "\$XCONF"
+                  rm -f "\$XCONF.pre-http2"
+                fi
+              else
+                echo "::warning::No certificate for \$NAME. Check that its DNS points at this server; it is served over plain HTTP until then."
+              fi
+            done
+
             nginx -t
             systemctl reload nginx
           fi
@@ -482,5 +570,8 @@ jobs:
           echo "## Static Site Deployed Successfully" >> $GITHUB_STEP_SUMMARY
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Domain:** https://${DEPLOY_DOMAIN}" >> $GITHUB_STEP_SUMMARY
+          if [ -n "${DEPLOY_EXTRA_DOMAINS}" ]; then
+            echo "**Also serving:** ${DEPLOY_EXTRA_DOMAINS}" >> $GITHUB_STEP_SUMMARY
+          fi
           echo "**Environment:** ${{ inputs.environment }}" >> $GITHUB_STEP_SUMMARY
           echo "**Server:** ${{ inputs.server_ip }}" >> $GITHUB_STEP_SUMMARY
