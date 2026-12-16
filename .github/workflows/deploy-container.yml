@@ -1,0 +1,266 @@
+name: Deploy Container (Reusable)
+
+# Builds an image from a Dockerfile, pushes it to ghcr.io, and runs it on a
+# server, listening on that server's loopback address only. Nothing about nginx:
+# whatever serves the public name proxies to http://127.0.0.1:{host_port} (see
+# extra_domains_upstream in deploy-static-site-vps.yml).
+#
+# The image needs a HEALTHCHECK. The new container replaces the old one only if
+# it becomes healthy; otherwise the old one is started again and the run fails.
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: 'Deployment environment (test, prod)'
+        required: true
+        type: string
+      image_name:
+        description: 'Image and container name, lower case, e.g. safii-storefront. The container is {image_name}-{environment}.'
+        required: true
+        type: string
+      dockerfile_path:
+        description: 'Path to the Dockerfile (relative to repo root)'
+        required: true
+        type: string
+      docker_context:
+        description: 'Docker build context (relative to repo root)'
+        required: false
+        type: string
+        default: '.'
+      build_args:
+        description: 'Newline-separated KEY=VALUE build arguments. Not for secrets: they stay readable in the image.'
+        required: false
+        type: string
+        default: ''
+      env_vars:
+        description: 'Newline-separated KEY=VALUE settings for the running container. Not for secrets: they are shown in the run log.'
+        required: false
+        type: string
+        default: ''
+      container_port:
+        description: 'Port the container listens on'
+        required: true
+        type: string
+      host_port:
+        description: 'Loopback port on the server (leave empty to use container_port)'
+        required: false
+        type: string
+        default: ''
+      memory:
+        description: 'Most memory the container may use, e.g. 512m'
+        required: false
+        type: string
+        default: '512m'
+      # Asked from the server, before anything there changes. Two machines on a
+      # private network can still have a firewall between them, and a container
+      # that starts but can't reach what it depends on looks healthy.
+      requires_url:
+        description: 'URL that must answer 2xx from the server for the deploy to go ahead, e.g. an API health check on the private network'
+        required: false
+        type: string
+        default: ''
+      server_ip:
+        description: 'Server IP address (use private VPC IP when bastion_ip is set)'
+        required: true
+        type: string
+      bastion_ip:
+        description: 'Bastion/jump host public IP for SSH ProxyJump (leave empty for direct SSH)'
+        required: false
+        type: string
+        default: ''
+
+    secrets:
+      SSH_PRIVATE_KEY:
+        description: 'SSH private key for server access'
+        required: true
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Per environment, because build arguments can differ between them.
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ inputs.image_name }}
+          tags: |
+            type=raw,value=${{ inputs.environment }}
+            type=sha,prefix=${{ inputs.environment }}-
+
+      - id: push
+        uses: docker/build-push-action@v5
+        with:
+          context: ${{ inputs.docker_context }}
+          file: ${{ inputs.dockerfile_path }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: ${{ inputs.build_args }}
+          cache-from: type=gha,scope=${{ inputs.image_name }}
+          cache-to: type=gha,mode=max,scope=${{ inputs.image_name }}
+
+  deploy:
+    runs-on: ubuntu-latest
+    needs: build
+    environment: ${{ inputs.environment }}
+    # Two runs at once would both rename and start the same container.
+    concurrency: deploy-container-${{ inputs.image_name }}-${{ inputs.environment }}
+    env:
+      SERVER_IP: ${{ inputs.server_ip }}
+      NAME: ${{ inputs.image_name }}-${{ inputs.environment }}
+      # By digest: exactly what this run built, whatever the tag says by then.
+      IMAGE: ghcr.io/${{ github.repository_owner }}/${{ inputs.image_name }}@${{ needs.build.outputs.digest }}
+    steps:
+      - name: Setup SSH
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.SSH_PRIVATE_KEY }}
+          BASTION: ${{ inputs.bastion_ip }}
+        run: |
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "${SSH_PRIVATE_KEY}" | tr -d '\r' > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          if ! ssh-keygen -l -f ~/.ssh/deploy_key > /dev/null 2>&1; then
+            echo "ERROR: deploy_key is invalid — check the SSH_PRIVATE_KEY secret" >&2
+            exit 1
+          fi
+          {
+            echo "Host ${SERVER_IP} ${BASTION}"
+            echo "    User root"
+            echo "    IdentityFile ~/.ssh/deploy_key"
+            echo "    StrictHostKeyChecking no"
+            echo "    UserKnownHostsFile /dev/null"
+            echo "    LogLevel ERROR"
+            if [ -n "${BASTION}" ]; then
+              echo "Host ${SERVER_IP}"
+              echo "    ProxyJump ${BASTION}"
+            fi
+          } > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+
+      - name: Prepare Server
+        env:
+          REQUIRES_URL: ${{ inputs.requires_url }}
+        run: |
+          ssh "${SERVER_IP}" "REQUIRES_URL=$(printf '%q' "${REQUIRES_URL}") bash -s" << 'ENDSSH'
+          set -euo pipefail
+          # Asked for up to two minutes: what it needs may be restarting in a deploy of its own.
+          if [ -n "${REQUIRES_URL}" ] && ! curl -fsS --max-time 10 --retry 12 --retry-delay 10 --retry-max-time 120 --retry-all-errors -o /dev/null "${REQUIRES_URL}"; then
+            echo "This server can't reach ${REQUIRES_URL}. Check that it is running and that the firewall lets this server in." >&2
+            exit 1
+          fi
+
+          FULL=$(df --output=pcent / | tail -1 | tr -dc '0-9')
+          if [ "${FULL}" -ge 90 ]; then
+            echo "The disk is ${FULL}% full, too full to pull an image safely." >&2
+            exit 1
+          fi
+
+          if ! command -v docker > /dev/null; then
+            echo "Installing Docker"
+            export DEBIAN_FRONTEND=noninteractive
+            apt-get -o DPkg::Lock::Timeout=300 update -qq
+            apt-get -o DPkg::Lock::Timeout=300 install -y -qq ca-certificates curl
+            install -m 0755 -d /etc/apt/keyrings
+            curl -fsSL https://download.docker.com/linux/ubuntu/gpg -o /etc/apt/keyrings/docker.asc
+            chmod a+r /etc/apt/keyrings/docker.asc
+            echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/ubuntu $(. /etc/os-release && echo "${VERSION_CODENAME}") stable" \
+              > /etc/apt/sources.list.d/docker.list
+            apt-get -o DPkg::Lock::Timeout=300 update -qq
+            apt-get -o DPkg::Lock::Timeout=300 install -y -qq docker-ce docker-ce-cli containerd.io
+            systemctl enable --now docker
+          fi
+          docker --version
+          ENDSSH
+
+      - name: Pull Image
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+        run: |
+          printf '%s' "${TOKEN}" | ssh "${SERVER_IP}" "docker login ghcr.io -u $(printf '%q' "${ACTOR}") --password-stdin"
+          ssh "${SERVER_IP}" "docker pull -q $(printf '%q' "${IMAGE}")"
+
+      - name: Replace Container
+        env:
+          ENV_VARS: ${{ inputs.env_vars }}
+          PORTS: 127.0.0.1:${{ inputs.host_port || inputs.container_port }}:${{ inputs.container_port }}
+          MEMORY: ${{ inputs.memory }}
+          SOURCE: https://github.com/${{ github.repository }}
+        run: |
+          SETTINGS="/root/.${NAME}.env"
+          printf '%s\n' "${ENV_VARS}" | ssh "${SERVER_IP}" "umask 077 && cat > $(printf '%q' "${SETTINGS}")"
+
+          REMOTE_ENV=""
+          for V in NAME IMAGE PORTS MEMORY SOURCE SETTINGS; do REMOTE_ENV+="${V}=$(printf '%q' "${!V}") "; done
+          ssh "${SERVER_IP}" "${REMOTE_ENV} bash -s" << 'ENDSSH'
+          set -euo pipefail
+          exists() { docker container inspect "$1" > /dev/null 2>&1; }
+
+          # Keep the running one until the new one has proved itself. A leftover
+          # "-previous" beside a running container is from an interrupted run.
+          if exists "${NAME}"; then
+            docker rm -f "${NAME}-previous" > /dev/null 2>&1 || true
+            docker stop "${NAME}" > /dev/null
+            docker rename "${NAME}" "${NAME}-previous"
+          fi
+
+          HEALTH=failed
+          if docker run -d --name "${NAME}" --restart unless-stopped \
+            --memory "${MEMORY}" \
+            --log-driver json-file --log-opt max-size=50m --log-opt max-file=3 \
+            -p "${PORTS}" --env-file "${SETTINGS}" "${IMAGE}"; then
+            for _ in $(seq 60); do
+              HEALTH=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}no HEALTHCHECK in the image{{end}}' "${NAME}")
+              [ "${HEALTH}" = "starting" ] || break
+              sleep 2
+            done
+          fi
+          docker logs --tail 50 "${NAME}" 2>&1 || true
+
+          if [ "${HEALTH}" != "healthy" ]; then
+            echo "The new container did not become healthy (${HEALTH})." >&2
+            docker rm -f "${NAME}" > /dev/null 2>&1 || true
+            if exists "${NAME}-previous"; then
+              docker rename "${NAME}-previous" "${NAME}"
+              docker start "${NAME}" > /dev/null
+              echo "The previous one is running again." >&2
+            fi
+            exit 1
+          fi
+
+          docker rm "${NAME}-previous" > /dev/null 2>&1 || true
+          # Only images this repository built; a failure here is not a failed deploy.
+          docker image prune -af --filter "label=org.opencontainers.image.source=${SOURCE}" || true
+          docker ps --filter "name=^${NAME}$"
+          ENDSSH
+
+      - name: Cleanup SSH Key
+        if: always()
+        run: rm -f ~/.ssh/deploy_key
+
+      - name: Deployment Summary
+        run: |
+          {
+            echo "## Container deployed"
+            echo ""
+            echo "**Container:** ${NAME} on ${SERVER_IP}"
+            echo "**Image:** \`${IMAGE}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
