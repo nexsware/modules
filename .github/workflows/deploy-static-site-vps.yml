@@ -87,6 +87,16 @@ on:
         required: false
         type: string
         default: ''
+      # For when the extra names belong to an app of their own on the same
+      # server (deploy-container.yml) rather than to this static build. The app
+      # sends its own security headers. While it isn't answering — not deployed
+      # yet, restarting, down — nginx serves this build instead, as it would
+      # without this input.
+      extra_domains_upstream:
+        description: 'Send extra_domains to this address, e.g. http://127.0.0.1:3000, falling back to the static site when nothing answers there.'
+        required: false
+        type: string
+        default: ''
       certbot_email:
         description: 'Email for certbot SSL certificate. Leave empty to skip SSL.'
         required: false
@@ -163,6 +173,7 @@ jobs:
           ENVIRONMENT: ${{ inputs.environment }}
           INCLUDE_WWW: ${{ inputs.include_www }}
           EXTRA_DOMAINS: ${{ inputs.extra_domains }}
+          EXTRA_UPSTREAM: ${{ inputs.extra_domains_upstream }}
         run: |
           if [ -n "${NGINX_DOMAIN}" ]; then
             RESOLVED="${NGINX_DOMAIN}"
@@ -217,7 +228,13 @@ jobs:
           done
           echo "DEPLOY_EXTRA_DOMAINS=${EXTRAS}" >> "$GITHUB_ENV"
           [ -n "${EXTRAS}" ] && echo "Also serving: ${EXTRAS}"
-          true
+
+          # No path: nginx would replace the visitor's path with it.
+          if [ -n "${EXTRA_UPSTREAM}" ] && ! printf '%s' "${EXTRA_UPSTREAM}" | grep -qE '^http://[a-z0-9.-]+(:[0-9]+)?$'; then
+            echo "extra_domains_upstream must look like http://127.0.0.1:3000 (got: ${EXTRA_UPSTREAM})" >&2
+            exit 1
+          fi
+          echo "DEPLOY_EXTRA_UPSTREAM=${EXTRA_UPSTREAM}" >> "$GITHUB_ENV"
 
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -315,6 +332,7 @@ jobs:
           SERVER_NAMES="${DEPLOY_SERVER_NAMES}"
           CERTBOT_ARGS="${DEPLOY_CERTBOT_ARGS}"
           EXTRAS="${DEPLOY_EXTRA_DOMAINS}"
+          EXTRA_UPSTREAM="${DEPLOY_EXTRA_UPSTREAM}"
           EMAIL="${{ inputs.certbot_email }}"
 
           # Built here rather than inline in the server block so the config
@@ -423,6 +441,43 @@ jobs:
           }
           NGINXEOF
 
+          # What the extra names are copied from: the site above, or a proxy to
+          # extra_domains_upstream. No security snippet on the proxied
+          # location, because the app sends its own headers and a browser
+          # enforces two policies both. The old page is a fallback for "nobody
+          # answered" only: an error page the app itself sends goes through.
+          EXTRA_TEMPLATE=/etc/nginx/sites-available/${DOMAIN}
+          if [ -n "${EXTRA_UPSTREAM}" ]; then
+            EXTRA_TEMPLATE=/etc/nginx/snippets/${DOMAIN}-extra.template
+            cat > "\$EXTRA_TEMPLATE" << 'EXTRAEOF'
+          server {
+              listen 80;
+              server_name _;
+              root /var/www/${DOMAIN};
+              server_tokens off;
+
+              location / {
+                  proxy_pass            ${EXTRA_UPSTREAM};
+                  proxy_http_version    1.1;
+                  proxy_set_header      Host \$host;
+                  proxy_set_header      X-Forwarded-For \$proxy_add_x_forwarded_for;
+                  proxy_set_header      X-Forwarded-Proto \$scheme;
+                  proxy_connect_timeout 2s;
+                  proxy_read_timeout    15s;
+                  error_page 502 504 = @static;
+              }
+
+              # =404 last, so /index.html is sent from here. As the last
+              # argument it would be looked up again, and proxied again.
+              location @static {
+                  try_files \$uri /index.html =404;
+                  add_header Cache-Control "no-cache";
+                  include /etc/nginx/snippets/${DOMAIN}-security.conf;
+              }
+          }
+          EXTRAEOF
+          fi
+
           # extra_domains: names dropped from the list lose their server block
           # and their certificate, so a customer who has left stops being
           # served and certbot stops trying to renew a name that no longer
@@ -442,14 +497,13 @@ jobs:
             esac
           done
 
-          # Each extra name is the server block above under another
-          # server_name, in a file of its own so certbot gives it a certificate
-          # of its own. Copied from the freshly written template on every
+          # Each extra name is that template under another server_name, in a
+          # file of its own so certbot gives it a certificate of its own. Copied from the freshly written template on every
           # deploy, so it can never drift from the main site's config; certbot
           # puts its TLS lines back further down, as it does for the main one.
           for NAME in ${EXTRAS}; do
             sed -E "s/^([[:space:]]*server_name)[^;]*;/\1 \$NAME;/" \
-              /etc/nginx/sites-available/${DOMAIN} > "/etc/nginx/sites-available/${DOMAIN}--\$NAME"
+              "\$EXTRA_TEMPLATE" > "/etc/nginx/sites-available/${DOMAIN}--\$NAME"
             ln -sf "/etc/nginx/sites-available/${DOMAIN}--\$NAME" "/etc/nginx/sites-enabled/${DOMAIN}--\$NAME"
           done
 
