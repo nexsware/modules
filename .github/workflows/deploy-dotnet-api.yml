@@ -160,6 +160,9 @@ on:
       TELNYX_API_KEY:
         description: 'Telnyx SMS API key (mapped to Telnyx__ApiKey)'
         required: false
+      SMS_AFRICASTALKING_APIKEY:
+        description: 'Africa''s Talking SMS API key (mapped to sms__africastalking__apiKey)'
+        required: false
       DARAJA_CONSUMER_KEY:
         description: 'M-Pesa Daraja consumer key (mapped to Daraja__ConsumerKey)'
         required: false
@@ -370,6 +373,9 @@ jobs:
           fi
           if [ -n "${{ secrets.TELNYX_API_KEY }}" ]; then
             ENV_FLAGS="$ENV_FLAGS -e Telnyx__ApiKey='${{ secrets.TELNYX_API_KEY }}'"
+          fi
+          if [ -n "${{ secrets.SMS_AFRICASTALKING_APIKEY }}" ]; then
+            ENV_FLAGS="$ENV_FLAGS -e sms__africastalking__apiKey='${{ secrets.SMS_AFRICASTALKING_APIKEY }}'"
           fi
           if [ -n "${{ secrets.DARAJA_CONSUMER_KEY }}" ]; then
             ENV_FLAGS="$ENV_FLAGS -e Daraja__ConsumerKey='${{ secrets.DARAJA_CONSUMER_KEY }}'"
