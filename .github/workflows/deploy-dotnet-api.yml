@@ -81,7 +81,16 @@ on:
         type: string
         default: '8080'
       host_port:
-        description: 'Port to bind on host (leave empty to use container_port)'
+        description: 'Not used: the host port is always container_port, which nginx proxies to. Kept so callers that pass it still work.'
+        required: false
+        type: string
+        default: ''
+      # With nginx in front, the container's port is published only on
+      # 127.0.0.1 (nginx) and this private address (other servers on the
+      # private network, such as a storefront calling the API directly), never
+      # on the public interface, where it would skip nginx and its TLS.
+      private_ip:
+        description: 'Private network address to publish the container port on, beside 127.0.0.1 (with setup_nginx)'
         required: false
         type: string
         default: ''
@@ -321,24 +330,39 @@ jobs:
 
       - name: Deploy Container to Server
         id: deploy-container
+        # Read from the environment, not pasted into the script, so they are
+        # checked before the shell sees them.
+        env:
+          PRIVATE_IP: ${{ inputs.private_ip }}
+          CONTAINER_PORT: ${{ inputs.container_port }}
         run: |
           SERVER_IP="${{ inputs.server_ip }}"
           CONTAINER_NAME="${{ inputs.container_name != '' && inputs.container_name || format('{0}-{1}', inputs.application_name, inputs.environment) }}"
           IMAGE_REPOSITORY="ghcr.io/nexsware/${{ inputs.image_name != '' && inputs.image_name || inputs.application_name }}"
           IMAGE_TAG="${{ inputs.environment }}"
           IMAGE_REF="${IMAGE_REPOSITORY}:${IMAGE_TAG}"
-          CONTAINER_PORT="${{ inputs.container_port }}"
-          HOST_PORT="${{ inputs.host_port != '' && inputs.host_port || inputs.container_port }}"
-          if [ "${{ inputs.setup_nginx }}" = "true" ]; then
-            PORT_BINDING="127.0.0.1:${HOST_PORT}:${CONTAINER_PORT}"
+          if ! echo "$CONTAINER_PORT" | grep -Eq '^[0-9]{1,5}$'; then
+            echo "::error::container_port must be a port number, got '$CONTAINER_PORT'"
+            exit 1
+          fi
+          if [ -n "$PRIVATE_IP" ] && ! echo "$PRIVATE_IP" | grep -Eq '^(10\.[0-9]{1,3}|172\.(1[6-9]|2[0-9]|3[01])|192\.168)\.[0-9]{1,3}\.[0-9]{1,3}$'; then
+            echo "::error::private_ip must be a private IPv4 address, got '$PRIVATE_IP'"
+            exit 1
+          fi
+          # nginx proxies to 127.0.0.1:container_port, so both sides stay that port.
+          if [ "${{ inputs.setup_nginx }}" = "true" ] && [ -n "$PRIVATE_IP" ]; then
+            PORT_FLAGS="-p 127.0.0.1:${CONTAINER_PORT}:${CONTAINER_PORT} -p ${PRIVATE_IP}:${CONTAINER_PORT}:${CONTAINER_PORT}"
+          elif [ "${{ inputs.setup_nginx }}" = "true" ]; then
+            echo "::warning::No private_ip given: port ${CONTAINER_PORT} is published on every interface, the public one included, so it skips nginx. Pass private_ip."
+            PORT_FLAGS="-p ${CONTAINER_PORT}:${CONTAINER_PORT}"
           else
-            PORT_BINDING="${HOST_PORT}:${CONTAINER_PORT}"
+            PORT_FLAGS="-p ${CONTAINER_PORT}:${CONTAINER_PORT}"
           fi
 
           echo "Deploying to server: $SERVER_IP (Ubuntu 24.04)"
           echo "Container name: $CONTAINER_NAME"
           echo "Image: $IMAGE_REF"
-          echo "Port mapping: $HOST_PORT:$CONTAINER_PORT"
+          echo "Port mapping: $PORT_FLAGS"
 
           # Parse environment variables from JSON
           ENV_VARS='${{ inputs.env_vars }}'
@@ -472,6 +496,19 @@ jobs:
             docker --version
           fi
 
+          # A private address this server doesn't have would fail docker run
+          # after the old container is gone, so it is refused first.
+          if [ -n "${PRIVATE_IP}" ]; then
+            if ! ip -4 -o addr show | grep -qF "inet ${PRIVATE_IP}/"; then
+              echo "✗ ${PRIVATE_IP} is not an address of this server. The running container is left as it is."
+              exit 1
+            fi
+            # Lets Docker bind the private address at boot, before the private
+            # interface has it, so the container still starts after a reboot.
+            echo "net.ipv4.ip_nonlocal_bind = 1" > /etc/sysctl.d/99-docker-private-bind.conf
+            sysctl -q -p /etc/sysctl.d/99-docker-private-bind.conf
+          fi
+
           echo "Logging in to GitHub Container Registry..."
           # Disk check BEFORE anything touches Docker. A full disk first shows
           # up as `docker login` failing to write its own ~1KB credentials file
@@ -509,7 +546,7 @@ jobs:
             --log-driver json-file \
             --log-opt max-size=50m \
             --log-opt max-file=3 \
-            -p ${{ inputs.container_port }}:${{ inputs.container_port }} \
+            ${PORT_FLAGS} \
             -e ASPNETCORE_ENVIRONMENT="${{ inputs.environment }}" \
             -e DOTNET_ENVIRONMENT="${{ inputs.environment }}" \
             ${ENV_FLAGS} \
@@ -704,5 +741,5 @@ jobs:
           echo "" >> $GITHUB_STEP_SUMMARY
           echo "**Server:** ${{ inputs.server_ip }}" >> $GITHUB_STEP_SUMMARY
           echo "**Container:** ${{ inputs.container_name != '' && inputs.container_name || format('{0}-{1}', inputs.application_name, inputs.environment) }}" >> $GITHUB_STEP_SUMMARY
-          echo "**Port:** ${{ inputs.host_port != '' && inputs.host_port || inputs.container_port }}" >> $GITHUB_STEP_SUMMARY
+          echo "**Port:** ${{ inputs.container_port }}" >> $GITHUB_STEP_SUMMARY
           echo "**Environment:** ${{ inputs.environment }}" >> $GITHUB_STEP_SUMMARY
